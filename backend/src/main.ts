@@ -6,6 +6,7 @@ import { createAppValidationPipe } from './validation.pipe';
 
 async function bootstrap() {
 	const app = await NestFactory.create(AppModule);
+	app.enableShutdownHooks();
 
 	app.enableCors({
 		origin: process.env.CORS_ORIGIN || 'http://localhost:5173',

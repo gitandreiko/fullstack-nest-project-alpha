@@ -1,10 +1,13 @@
 import { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Test } from '@nestjs/testing';
 import { WorkspaceRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import Redis from 'ioredis';
+import { setTimeout as delay } from 'node:timers/promises';
 import * as request from 'supertest';
 import { AppModule } from '../src/app.module';
+import { createCacheConfig } from '../src/cache/cache.config';
 import { CacheModule } from '../src/cache/cache.module';
 import { CacheService, ttlWithJitter } from '../src/cache/cache.service';
 import { REDIS_CLIENT } from '../src/cache/cache.tokens';
@@ -88,6 +91,11 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 		const params = { q, limit, offset };
 		searchParams.set(JSON.stringify(params), params);
 		const key = cache.searchKey(ids.workspace, await version(), params);
+		cacheKeys.add(key);
+		return key;
+	};
+	const isolatedKey = (suffix: string) => {
+		const key = cache.projectsKey(`${ids.workspace}-${suffix}`, '0');
 		cacheKeys.add(key);
 		return key;
 	};
@@ -413,6 +421,11 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.send({ name: 'Task 4 Mutation Project' })
 			.expect(201);
 		expect(Number(await version())).toBe(previous + 1);
+		const findProject = async () => {
+			const response = await listProjects(viewerToken).expect(200);
+			return response.body.find((project: { id: string }) => project.id === created.body.id);
+		};
+		expect((await findProject()).name).toBe('Task 4 Mutation Project');
 
 		previous = Number(await version());
 		await request(app.getHttpServer())
@@ -421,6 +434,7 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.send({ name: 'Task 4 Mutation Project Updated' })
 			.expect(200);
 		expect(Number(await version())).toBe(previous + 1);
+		expect((await findProject()).name).toBe('Task 4 Mutation Project Updated');
 
 		previous = Number(await version());
 		await request(app.getHttpServer())
@@ -428,6 +442,7 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.set(auth(memberToken))
 			.expect(200);
 		expect(Number(await version())).toBe(previous + 1);
+		expect((await findProject()).status).toBe('ARCHIVED');
 
 		previous = Number(await version());
 		await request(app.getHttpServer())
@@ -435,6 +450,7 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.set(auth(ownerToken))
 			.expect(200);
 		expect(Number(await version())).toBe(previous + 1);
+		expect(await findProject()).toBeUndefined();
 	});
 
 	it('does not change another workspace version after a local mutation', async () => {
@@ -460,6 +476,7 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.get(`/workspaces/${ids.foreignWorkspace}/projects`)
 			.set(auth(foreignOwnerToken))
 			.expect(200);
+		cacheKeys.add(cache.projectsKey(ids.foreignWorkspace, String(foreignBefore)));
 	});
 
 	it('bumps workspace version after every document mutation', async () => {
@@ -470,6 +487,11 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.send({ title: 'Task 4 Mutation Document', content: '' })
 			.expect(201);
 		expect(Number(await version())).toBe(previous + 1);
+		const findDocument = async () => {
+			const response = await searchDocuments(viewerToken, 'Task 4 Mutation Document').expect(200);
+			return response.body.find((document: SearchResult) => document.id === created.body.id);
+		};
+		expect((await findDocument()).title).toBe('Task 4 Mutation Document');
 
 		previous = Number(await version());
 		await request(app.getHttpServer())
@@ -478,6 +500,7 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.send({ title: 'Task 4 Mutation Document Updated' })
 			.expect(200);
 		expect(Number(await version())).toBe(previous + 1);
+		expect((await findDocument()).title).toBe('Task 4 Mutation Document Updated');
 
 		previous = Number(await version());
 		await request(app.getHttpServer())
@@ -485,6 +508,7 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.set(auth(memberToken))
 			.expect(200);
 		expect(Number(await version())).toBe(previous + 1);
+		expect((await findDocument()).status).toBe('ARCHIVED');
 
 		previous = Number(await version());
 		await request(app.getHttpServer())
@@ -492,6 +516,7 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 			.set(auth(ownerToken))
 			.expect(200);
 		expect(Number(await version())).toBe(previous + 1);
+		expect(await findDocument()).toBeUndefined();
 	});
 
 	it('coalesces concurrent project-list misses without mocking PostgreSQL', async () => {
@@ -504,6 +529,132 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 		} finally {
 			projectFindMany.mockRestore();
 		}
+	});
+
+	it('does not read Redis before policy rejects an outsider or a forbidden mutation', async () => {
+		await listProjects(ownerToken).expect(200);
+		const get = jest.spyOn(redis, 'get');
+		const incr = jest.spyOn(redis, 'incr');
+		try {
+			await listProjects(outsiderToken).expect(404);
+			await searchDocuments(outsiderToken, 'Orchid quantum manual').expect(404);
+			await request(app.getHttpServer())
+				.patch(`/projects/${ids.project}`)
+				.set(auth(viewerToken))
+				.send({ name: 'Forbidden change' })
+				.expect(403);
+			expect(get).not.toHaveBeenCalled();
+			expect(incr).not.toHaveBeenCalled();
+		} finally {
+			get.mockRestore();
+			incr.mockRestore();
+		}
+	});
+
+	it('uses PostgreSQL on both endpoints without a Redis client when caching is disabled', async () => {
+		const previous = process.env.CACHE_ENABLED;
+		let disabledApp: INestApplication | undefined;
+		try {
+			process.env.CACHE_ENABLED = 'false';
+			const fixture = await Test.createTestingModule({ imports: [AppModule] }).compile();
+			disabledApp = fixture.createNestApplication();
+			disabledApp.useGlobalPipes(createAppValidationPipe());
+			await disabledApp.init();
+			expect(disabledApp.get(REDIS_CLIENT)).toBeNull();
+			const disabledPrisma = disabledApp.get(PrismaService);
+			const list = jest.spyOn(disabledPrisma.project, 'findMany');
+			const search = jest.spyOn(disabledPrisma, '$transaction');
+			try {
+				for (let attempt = 0; attempt < 2; attempt += 1) {
+					await request(disabledApp.getHttpServer())
+						.get(`/workspaces/${ids.workspace}/projects`)
+						.set(auth(ownerToken))
+						.expect(200);
+					await request(disabledApp.getHttpServer())
+						.get(`/workspaces/${ids.workspace}/documents/search`)
+						.set(auth(ownerToken))
+						.query({ q: 'Isolation lighthouse signal' })
+						.expect(200);
+				}
+				expect(list).toHaveBeenCalledTimes(2);
+				expect(search).toHaveBeenCalledTimes(2);
+			} finally {
+				list.mockRestore();
+				search.mockRestore();
+			}
+		} finally {
+			if (disabledApp) await disabledApp.close();
+			if (previous === undefined) delete process.env.CACHE_ENABLED;
+			else process.env.CACHE_ENABLED = previous;
+		}
+	});
+
+	it('returns the cache filled between the first read and acquiring the lock', async () => {
+		const key = isolatedKey('second-read');
+		await redis.set(key, JSON.stringify(['already-loaded']), 'EX', 60);
+		const get = jest.spyOn(redis, 'get').mockResolvedValueOnce(null);
+		const load = jest.fn(async () => ['unnecessary-load']);
+		try {
+			await expect(cache.remember(key, 60, load)).resolves.toEqual(['already-loaded']);
+			expect(load).not.toHaveBeenCalled();
+			expect(await redis.get(`${key}:lock`)).toBeNull();
+		} finally {
+			get.mockRestore();
+		}
+	});
+
+	it('bounds waiting for another lock owner and falls back without deleting its lock', async () => {
+		const key = isolatedKey('bounded-wait');
+		await redis.set(`${key}:lock`, 'other-owner', 'PX', 5000, 'NX');
+		const load = jest.fn(async () => ['database-fallback']);
+		await expect(cache.remember(key, 60, load)).resolves.toEqual(['database-fallback']);
+		expect(load).toHaveBeenCalledTimes(1);
+		expect(await redis.get(`${key}:lock`)).toBe('other-owner');
+		expect(await redis.get(key)).toBeNull();
+	});
+
+	it('does not release a replacement lock after the original lease expires', async () => {
+		const key = isolatedKey('replacement-lock');
+		await cache.remember(key, 60, async () => {
+			expect(await redis.pttl(`${key}:lock`)).toBeGreaterThan(0);
+			await redis.pexpire(`${key}:lock`, 1);
+			await delay(10);
+			expect(await redis.set(`${key}:lock`, 'new-owner', 'PX', 5000, 'NX')).toBe('OK');
+			return ['loaded'];
+		});
+		expect(await redis.get(`${key}:lock`)).toBe('new-owner');
+	});
+
+	it('propagates loader errors and still releases its lock', async () => {
+		const key = isolatedKey('loader-error');
+		const failure = new Error('database loader failed');
+		await expect(
+			cache.remember(key, 60, async () => {
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(await redis.get(key)).toBeNull();
+		expect(await redis.get(`${key}:lock`)).toBeNull();
+	});
+
+	it('keeps an in-flight old loader in the captured version after invalidation', async () => {
+		const workspaceId = `${ids.workspace}-in-flight`;
+		const oldKey = cache.projectsKey(workspaceId, '0');
+		const newKey = cache.projectsKey(workspaceId, '1');
+		cacheKeys.add(cache.workspaceVersionKey(workspaceId));
+		cacheKeys.add(oldKey);
+		cacheKeys.add(newKey);
+		await cache.remember(oldKey, 60, async () => {
+			await cache.invalidateWorkspace(workspaceId);
+			return ['old-value'];
+		});
+		expect(await cache.getWorkspaceVersion(workspaceId)).toBe('1');
+		expect(await redis.ttl(cache.workspaceVersionKey(workspaceId))).toBe(-1);
+		await expect(cache.remember(newKey, 60, async () => ['fresh-value'])).resolves.toEqual([
+			'fresh-value',
+		]);
+		expect(JSON.parse((await redis.get(oldKey))!)).toEqual(['old-value']);
+		expect(JSON.parse((await redis.get(newKey))!)).toEqual(['fresh-value']);
 	});
 
 	it('closes a ready Redis client gracefully without leaving it open', async () => {
@@ -534,6 +685,27 @@ describeWithRedis('Task 4 Redis cache-aside (e2e)', () => {
 		expect(quit).toHaveBeenCalledTimes(1);
 		expect(disconnect).toHaveBeenCalledTimes(1);
 		expect(shutdownRedis.status).toBe('end');
+	});
+
+	it('disconnects when graceful Redis shutdown never finishes', async () => {
+		const moduleFixture = await Test.createTestingModule({ imports: [AppModule] }).compile();
+		const shutdownApp = moduleFixture.createNestApplication();
+		await shutdownApp.init();
+		const shutdownRedis = shutdownApp.get<Redis>(REDIS_CLIENT);
+		await shutdownRedis.connect();
+		const quit = jest
+			.spyOn(shutdownRedis, 'quit')
+			.mockImplementationOnce(() => new Promise(() => {}));
+		const disconnect = jest.spyOn(shutdownRedis, 'disconnect');
+		try {
+			await shutdownApp.close();
+			expect(quit).toHaveBeenCalledTimes(1);
+			expect(disconnect).toHaveBeenCalledTimes(1);
+			expect(shutdownRedis.status).toBe('end');
+		} finally {
+			quit.mockRestore();
+			disconnect.mockRestore();
+		}
 	});
 });
 
@@ -713,5 +885,56 @@ describeWithoutRedis('Task 4 degraded mode with Redis stopped (e2e)', () => {
 			.query({ q: 'Degraded redis search' })
 			.expect(404);
 		expect(connect).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe('Cache configuration validation', () => {
+	const names = [
+		'CACHE_ENABLED',
+		'REDIS_URL',
+		'CACHE_PROJECTS_TTL_SECONDS',
+		'CACHE_SEARCH_TTL_SECONDS',
+		'CACHE_LOCK_TTL_MS',
+	];
+	const read = (values: Record<string, string> = {}) => {
+		const previous = names.map((name) => process.env[name]);
+		try {
+			for (const name of names) delete process.env[name];
+			return createCacheConfig(new ConfigService(values));
+		} finally {
+			names.forEach((name, index) => {
+				if (previous[index] === undefined) delete process.env[name];
+				else process.env[name] = previous[index];
+			});
+		}
+	};
+
+	it('defaults to disabled with positive default durations', () => {
+		expect(read()).toEqual({
+			enabled: false,
+			redisUrl: undefined,
+			projectsTtlSeconds: 60,
+			searchTtlSeconds: 30,
+			lockTtlMs: 5000,
+		});
+		expect(read({ CACHE_ENABLED: 'false' }).enabled).toBe(false);
+		expect(read({ CACHE_ENABLED: 'true', REDIS_URL: 'redis://redis:6379' }).enabled).toBe(true);
+	});
+
+	it.each(['', 'TRUE', '1', 'flase'])('rejects an invalid enable flag: %p', (value) => {
+		expect(() => read({ CACHE_ENABLED: value })).toThrow('CACHE_ENABLED');
+	});
+
+	it.each(names.slice(2))('validates positive integral durations: %s', (name) => {
+		for (const value of ['', ' ', '0', '-1', '1.5', 'NaN', 'Infinity']) {
+			expect(() => read({ [name]: value })).toThrow(name);
+		}
+		expect(() => read({ [name]: '1' })).not.toThrow();
+	});
+
+	it('requires a valid Redis URL only when enabled', () => {
+		expect(() => read({ CACHE_ENABLED: 'true' })).toThrow('REDIS_URL');
+		expect(() => read({ CACHE_ENABLED: 'true', REDIS_URL: 'http://invalid' })).toThrow('REDIS_URL');
+		expect(() => read({ CACHE_ENABLED: 'false', REDIS_URL: 'unused' })).not.toThrow();
 	});
 });
