@@ -97,3 +97,29 @@ button {
 .doc span {
 	color: #687386;
 }
+.attachments {
+	margin-top: 20px;
+}
+.attachment-list {
+	list-style: none;
+	padding: 0;
+}
+.attachment-row {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	align-items: center;
+	gap: 8px 16px;
+	padding: 10px 0;
+	border-top: 1px solid #e2e7ef;
+	overflow-wrap: anywhere;
+}
+.attachment-row small {
+	display: block;
+	margin-top: 4px;
+	color: #687386;
+}
+button:disabled {
+	opacity: 0.6;
+	cursor: default;
+}

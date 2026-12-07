@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { api } from '../../../shared/api';
+import { api, apiResponse } from '../../../shared/api';
 import { Layout } from '../../../widgets/layout';
 
 export function ProjectPage() {
@@ -13,6 +13,8 @@ export function ProjectPage() {
 	const [title, setTitle] = useState('');
 	const [content, setContent] = useState('');
 	const [error, setError] = useState<string | null>(null);
+	const [exporting, setExporting] = useState(false);
+	const [exportError, setExportError] = useState('');
 	const load = () =>
 		api('/projects/' + id)
 			.then((data) => {
@@ -75,11 +77,37 @@ export function ProjectPage() {
 		);
 	}
 
+	async function exportCsv() {
+		setExporting(true);
+		setExportError('');
+		try {
+			const response = await apiResponse(`/workspaces/${project.workspaceId}/documents/export.csv`);
+			const url = URL.createObjectURL(await response.blob());
+			const link = document.createElement('a');
+			link.href = url;
+			link.download = 'documents.csv';
+			link.click();
+			window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+		} catch (error) {
+			setExportError(error instanceof Error ? error.message : 'Не удалось скачать CSV');
+		} finally {
+			setExporting(false);
+		}
+	}
+
 	return (
 		<Layout>
 			<Link to="/projects">← Проекты</Link>
 			<h1>{project.name}</h1>
 			<p>{project.description}</p>
+			<button disabled={exporting || project.id !== id} onClick={exportCsv}>
+				{exporting ? 'Подготовка CSV…' : 'Скачать CSV рабочей области'}
+			</button>
+			{exportError && (
+				<p className="error" role="alert">
+					{exportError}
+				</p>
+			)}
 			<h2>Документы ({documents.length})</h2>
 			<input
 				type="search"

@@ -266,6 +266,17 @@ describe('Task 5 object storage and streaming export (e2e)', () => {
 					cleanupErrors.push(error);
 				}
 			}
+			if (storage) {
+				for (const workspaceId of [ids.workspace, ids.foreignWorkspace]) {
+					try {
+						for await (const key of storage.list(`workspaces/${workspaceId}/`)) {
+							if (key) throw new Error('Task 5 test workspace still contains a storage object');
+						}
+					} catch (error) {
+						cleanupErrors.push(error);
+					}
+				}
+			}
 		} finally {
 			if (app) await app.close();
 		}
@@ -523,7 +534,23 @@ describe('Task 5 object storage and streaming export (e2e)', () => {
 		).toMatchObject({ status: 'PENDING' });
 
 		const wrongType = await createUpload(ownerToken, expected, 'wrong-type.txt');
-		await put(wrongType, expected, 'text/csv');
+		const rejectedPut = await fetch(wrongType.uploadUrl, {
+			method: 'PUT',
+			headers: { 'content-type': 'text/csv' },
+			body: Buffer.from(expected),
+		});
+		expect(rejectedPut.status).toBe(403);
+		await rejectedPut.body?.cancel();
+		const stored = await prisma.documentFile.findUniqueOrThrow({
+			where: { id: wrongType.file.id },
+		});
+		// Sign a separate test URL so HEAD can observe the mismatch in storage.
+		const uploadUrl = await storage.createUploadUrl({
+			objectKey: stored.objectKey,
+			mimeType: 'text/csv',
+			expiresInSeconds: 60,
+		});
+		await put({ ...wrongType, uploadUrl }, expected, 'text/csv');
 		await request(app.getHttpServer())
 			.post(completePath(ids.document, wrongType.file.id))
 			.set(auth(ownerToken))

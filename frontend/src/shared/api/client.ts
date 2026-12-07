@@ -1,6 +1,6 @@
 const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
-export const api = async (path: string, options: RequestInit = {}) => {
+export const apiResponse = async (path: string, options: RequestInit = {}) => {
 	const token = localStorage.getItem('token');
 	const response = await fetch(API + path, {
 		...options,
@@ -24,5 +24,10 @@ export const api = async (path: string, options: RequestInit = {}) => {
 		);
 	}
 
-	return response.status === 204 ? null : response.json();
+	return response;
 };
+
+export async function api(path: string, options: RequestInit = {}) {
+	const response = await apiResponse(path, options);
+	return response.status === 204 ? null : response.json();
+}

@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { AccessAction, AccessResource, assertAllowed } from './permissions';
+import { AccessAction, AccessResource, assertAllowed, permissions } from './permissions';
 
 @Injectable()
 export class AccessPolicyService {
@@ -65,7 +65,26 @@ export class AccessPolicyService {
 		return project;
 	}
 
+	async documentCapabilities(userId: string, documentId: string) {
+		const { role } = await this.requireDocumentMembership(userId, documentId, 'view');
+		const canUpdateDocument = permissions.document.update.includes(role);
+		return {
+			canUpdateDocument,
+			canDeleteDocument: permissions.document.delete.includes(role),
+			canManageFiles: canUpdateDocument,
+		};
+	}
+
 	async requireDocument(userId: string, documentId: string, action: AccessAction) {
+		const { document } = await this.requireDocumentMembership(userId, documentId, action);
+		return document;
+	}
+
+	private async requireDocumentMembership(
+		userId: string,
+		documentId: string,
+		action: AccessAction,
+	) {
 		const document = await this.prisma.document.findUnique({
 			where: { id: documentId },
 			include: {
@@ -79,7 +98,12 @@ export class AccessPolicyService {
 			throw new NotFoundException();
 		}
 
-		await this.requireMembership(userId, document.project.workspaceId, 'document', action);
-		return document;
+		const { role } = await this.requireMembership(
+			userId,
+			document.project.workspaceId,
+			'document',
+			action,
+		);
+		return { document, role };
 	}
 }

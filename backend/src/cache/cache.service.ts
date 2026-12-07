@@ -133,16 +133,21 @@ export class CacheService implements OnModuleDestroy {
 
 		try {
 			if (this.redis.status === 'ready') {
-				await this.quitWithTimeout();
+				await this.closeRedisWithTimeout(this.redis, () => this.redis?.quit());
+				this.redis.off('error', this.handleClientError);
 				return;
 			}
 		} catch (error) {
 			this.logFailure('graceful shutdown', error);
+		}
+
+		try {
+			await this.closeRedisWithTimeout(this.redis, () => this.redis?.disconnect());
+		} catch (error) {
+			this.logFailure('forced shutdown', error);
 		} finally {
 			this.redis.off('error', this.handleClientError);
 		}
-
-		this.redis.disconnect();
 	}
 
 	private async read<T>(key: string): Promise<CacheRead<T>> {
@@ -212,17 +217,23 @@ export class CacheService implements OnModuleDestroy {
 		}
 	}
 
-	private async quitWithTimeout() {
-		if (!this.redis) return;
+	private async closeRedisWithTimeout(redis: Redis, close: () => unknown) {
+		if (redis.status === 'end') return;
 		let timeout: NodeJS.Timeout | undefined;
+		let onEnd = () => {};
+		const ended = new Promise<void>((resolve) => {
+			onEnd = resolve;
+			redis.once('end', onEnd);
+		});
 		const timedOut = new Promise<never>((_resolve, reject) => {
 			timeout = setTimeout(() => reject(new Error('Redis shutdown timed out')), shutdownTimeoutMs);
 			timeout.unref();
 		});
 
 		try {
-			await Promise.race([this.redis.quit(), timedOut]);
+			await Promise.race([Promise.resolve(close()).then(() => ended), timedOut]);
 		} finally {
+			redis.off('end', onEnd);
 			if (timeout) clearTimeout(timeout);
 		}
 	}

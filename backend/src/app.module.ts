@@ -1,6 +1,7 @@
 import { Controller, Get, Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { AuthModule } from './auth/auth.module';
+import { DocumentFilesModule } from './document-files/document-files.module';
 import { DocumentsModule } from './documents/documents.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectsModule } from './projects/projects.module';
@@ -26,6 +27,7 @@ class HealthController {
 		WorkspacesModule,
 		ProjectsModule,
 		DocumentsModule,
+		DocumentFilesModule,
 	],
 	controllers: [HealthController],
 })
